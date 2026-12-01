@@ -11,6 +11,7 @@ import streamlit as st
 
 from classify import companies as _companies
 from classify import pipeline
+from classify import priority
 from classify import qualified as _qualified
 from classify.leads import LEAD_CATEGORIES, classify_dataframe
 from ingest import authoredup, hubspot, refresh_all, wordpress
@@ -147,6 +148,16 @@ def load_tasks() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600)
+def load_asana_tasks() -> pd.DataFrame:
+    db.init_db()
+    with db.connect() as conn:
+        try:
+            return pd.read_sql("SELECT * FROM asana_tasks", conn)
+        except Exception:
+            return pd.DataFrame()
+
+
+@st.cache_data(ttl=3600)
 def load_deal_pipelines() -> list[dict]:
     """Pipeline + stage names/order used to label the funnels.
 
@@ -211,7 +222,8 @@ def refresh_from_hubspot():
 
 def _clear_all_caches() -> None:
     for loader in (load_contacts, load_companies, load_forms, load_form_submissions,
-                   load_linkedin_posts, load_deals, load_tasks, load_deal_pipelines):
+                   load_linkedin_posts, load_deals, load_tasks, load_deal_pipelines,
+                   load_asana_tasks):
         loader.clear()
 
 
@@ -1291,6 +1303,200 @@ with st.expander(f"🌱 Pipeline generation — accounts & leads to work ({len(l
     _render_action_queue(
         lead_actions, 15,
         "<div style='font-size:0.85rem; color:#666;'>No hot accounts or stalled / warm leads right now.</div>",
+    )
+
+
+# ===========================================================================
+# 1c) 📅 THIS WEEK — every task due this week, across HubSpot *and* Asana
+# ===========================================================================
+# "Do This Now" above is scoped to open-deal tasks only. This is the full weekly
+# plan: overdue + due within 7 days from both task sources, most urgent first.
+_week_end_ts = now_ts + pd.Timedelta(days=7)
+_asana_df = load_asana_tasks()
+
+
+def _this_week_tasks() -> pd.DataFrame:
+    rows = []
+    if not active_tasks.empty and "due_at" in active_tasks.columns:
+        due = active_tasks[active_tasks["due_at"].notna() & (active_tasks["due_at"] < _week_end_ts)]
+        for _, t in due.iterrows():
+            p = priority.compute(t["due_at"].date(), t.get("priority"))
+            _deal_ids = _task_open_deals(t)
+            rows.append({
+                "When": p.label, "_s": p.score, "Source": "HubSpot",
+                "Task": t.get("subject") or "(no subject)",
+                "For": (open_deal_names.get(_deal_ids[0]) if _deal_ids else None) or "—",
+                "Link": _task_url(t.get("id")),
+            })
+    if not _asana_df.empty and "due_on" in _asana_df.columns:
+        _due_on = pd.to_datetime(_asana_df["due_on"], errors="coerce", utc=True)
+        for (_, t), dd in zip(_asana_df.iterrows(), _due_on):
+            if pd.isna(dd) or dd >= _week_end_ts:
+                continue
+            p = priority.compute(dd.date(), "medium")
+            rows.append({
+                "When": p.label, "_s": p.score, "Source": "Asana",
+                "Task": t.get("name") or "(no name)",
+                "For": t.get("company") or "—", "Link": t.get("url"),
+            })
+    return pd.DataFrame(rows).sort_values("_s") if rows else pd.DataFrame()
+
+
+st.markdown("#### 📅 This Week — what you absolutely need to finish")
+st.caption("Overdue plus everything due in the next 7 days, across HubSpot tasks and Asana. Most urgent first.")
+_tw = _this_week_tasks()
+if _tw.empty:
+    st.success("Nothing overdue or due in the next 7 days. 🎉")
+else:
+    _n_overdue_tw = int(_tw["When"].str.contains("overdue", case=False).sum())
+    st.caption(f"{len(_tw)} item(s) this week" + (f" · {_n_overdue_tw} already overdue" if _n_overdue_tw else ""))
+    st.dataframe(
+        _tw.head(15)[["When", "Source", "Task", "For", "Link"]],
+        width="stretch", hide_index=True,
+        column_config={"Link": st.column_config.LinkColumn("", display_text="Open ↗", width="small")},
+    )
+
+
+# ===========================================================================
+# 1d) 🤝 MOVE DEALS FORWARD — open deals that need a next step
+# ===========================================================================
+# Answers "how do we move deals forward" by surfacing only the open deals that
+# are blocked: an overdue task, a close date bearing down, or — the quiet
+# killer — no scheduled next step at all. Healthy deals (a future task already
+# booked) are omitted; they are not what needs a decision.
+st.markdown("#### 🤝 Move Deals Forward — open deals that need a next step")
+if open_deals.empty:
+    st.info("No open deals in the cache. Confirm the `crm.objects.deals.read` scope, then refresh.")
+else:
+    _overdue_deal_ids: set[str] = set()
+    if not overdue_tasks.empty:
+        for _, _t in overdue_tasks.iterrows():
+            for _did in _task_open_deals(_t):
+                _overdue_deal_ids.add(_did)
+    _closing_ids = set(closing_period["id"].astype(str)) if not closing_period.empty else set()
+
+    def _next_step(row):
+        did = str(row["id"])
+        cd = row.get("closedate")
+        if did in _overdue_deal_ids:
+            return (0, "🚨 Overdue task — clear it to unblock the deal")
+        if did in _closing_ids:
+            return (1, f"💰 Closing {cd.strftime('%b %d') if pd.notna(cd) else 'soon'} — confirm & push to close")
+        if did not in deal_next_due:
+            return (2, "➕ No next step scheduled — book the next meeting or task")
+        return (3, f"📌 Next task {deal_next_due[did].strftime('%b %d')} — on track")
+
+    _mdf = open_deals.copy()
+    _steps = _mdf.apply(_next_step, axis=1)
+    _mdf["_rank"] = [s[0] for s in _steps]
+    _mdf["Next step"] = [s[1] for s in _steps]
+    _needs = _mdf[_mdf["_rank"] <= 2].copy()  # omit deals that already have a future task
+    if _needs.empty:
+        st.success("Every open deal already has a scheduled next step. 👍")
+    else:
+        _needs["Deal"] = _needs["name"]
+        _needs["Company"] = _needs["primary_company_id"].apply(lambda c: company_name_lookup.get(c) if c else None)
+        _needs["Amount"] = _needs["amount"].fillna(0)
+        _needs["Stage"] = _needs["stage_label"].fillna(_needs["dealstage"])
+        _needs["HubSpot"] = _needs.apply(lambda r: _deal_url(r["id"], r.get("hubspot_url")), axis=1)
+        _needs = _needs.sort_values(["_rank", "Amount"], ascending=[True, False])
+        _n_nostep = int((_needs["_rank"] == 2).sum())
+        st.caption(
+            f"{len(_needs)} open deal(s) need attention"
+            + (f" · **{_n_nostep} have no next step booked** (the fastest way to keep them alive)" if _n_nostep else "")
+        )
+        st.dataframe(
+            _needs.head(15)[["Deal", "Company", "Amount", "Stage", "Next step", "HubSpot"]],
+            width="stretch", hide_index=True, height=420,
+            column_config={
+                "Amount": st.column_config.NumberColumn(format="$%d", width="small"),
+                "Next step": st.column_config.TextColumn(width="large"),
+                "HubSpot": st.column_config.LinkColumn("", display_text="Open ↗", width="small"),
+            },
+        )
+
+
+# ===========================================================================
+# 1e) 🎤 EVENT & CONFERENCE FOLLOW-UPS — leads from events gone quiet
+# ===========================================================================
+_EVENT_KEYWORDS = (
+    "conference", "summit", "roundtable", "expo", "webinar", "booth", "event",
+    "meetup", "forum", "symposium", "trade show", "tradeshow", "t3", "wealthstack",
+    "wealth@work", "future proof", "futureproof", "in|vest", "schwab impact",
+    "morningstar", "exchange etf", "disrupt", "advisor circle", "nexus", "latam",
+)
+
+
+def _event_source_label(row) -> str | None:
+    """A human event name when the contact looks conference/event-sourced, else None.
+
+    Reads HubSpot conversion-event names and original-source detail; a plain
+    OFFLINE source (how imported event lists usually land) also counts.
+    """
+    candidates = [
+        row.get("recent_conversion_event_name"), row.get("first_conversion_event_name"),
+        row.get("hs_analytics_source_data_1"), row.get("hs_analytics_source_data_2"),
+    ]
+    texts = [str(c).strip() for c in candidates
+             if c is not None and str(c).strip() and str(c).strip().lower() != "nan"]
+    for t in texts:
+        if any(k in t.lower() for k in _EVENT_KEYWORDS):
+            return t
+    if str(row.get("hs_analytics_source") or "").strip().upper() == "OFFLINE":
+        return texts[0] if texts else "Offline / event import"
+    return None
+
+
+def _event_followups() -> pd.DataFrame:
+    if classified.empty:
+        return pd.DataFrame()
+    df = classified[classified["lead_status"] == "lead"].copy()
+    df = df[~df["email"].apply(_is_excluded)]
+    if df.empty:
+        return df
+    df["_event"] = df.apply(_event_source_label, axis=1)
+    df = df[df["_event"].notna()].copy()
+    if df.empty:
+        return df
+    df["_last_contacted"] = pd.to_datetime(df.get("notes_last_contacted"), errors="coerce", utc=True)
+    df["_days_since"] = (now_ts - df["_last_contacted"]).dt.days
+    # Needs a follow-up: never contacted, or quiet for 14+ days.
+    df = df[df["_last_contacted"].isna() | (df["_days_since"] >= 14)].copy()
+    if df.empty:
+        return df
+    df["_deals"] = df.get("num_associated_deals", 0).fillna(0)
+    return df.sort_values("createdate", ascending=False)
+
+
+st.markdown("#### 🎤 Event & Conference Follow-ups")
+st.caption("ICP contacts who came in from a conference or event and have gone quiet (never contacted, or 14+ days) — the ones most likely to go cold.")
+_ev = _event_followups()
+if _ev.empty:
+    st.info(
+        "No open event/conference follow-ups detected. This reads HubSpot original source "
+        "(OFFLINE) and conversion-event names — tag event leads there and they surface here."
+    )
+else:
+    ev = _ev.head(15).copy()
+    ev["Contact"] = ev["email"]
+    ev["Company"] = ev["company_id"].apply(lambda c: company_name_lookup.get(c) if c else None)
+    ev["Event / source"] = ev["_event"]
+    ev["Added"] = ev["createdate"].dt.date
+    ev["Last contacted"] = ev.apply(
+        lambda r: "never" if pd.isna(r["_last_contacted"]) else f"{int(r['_days_since'])}d ago", axis=1
+    )
+    ev["Deals"] = ev["_deals"].astype(int)
+    ev["HubSpot"] = ev["id"].apply(_contact_url)
+    st.caption(f"{len(_ev)} event contact(s) need a follow-up — showing the {min(15, len(_ev))} most recent.")
+    st.dataframe(
+        ev[["Contact", "Company", "Event / source", "Added", "Last contacted", "Deals", "HubSpot"]],
+        width="stretch", hide_index=True, height=420,
+        column_config={
+            "Contact": st.column_config.TextColumn(width="medium"),
+            "Event / source": st.column_config.TextColumn(width="medium"),
+            "Deals": st.column_config.NumberColumn(width="small", help="Associated deals — 0 means not yet in pipeline"),
+            "HubSpot": st.column_config.LinkColumn("", display_text="Open ↗", width="small"),
+        },
     )
 
 
